@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from tradingagents.agents.schemas import ResearchPlan, render_research_plan
+from tradingagents.agents.schemas import (
+    ResearchPlan,
+    render_quant_context,
+    render_research_plan,
+)
 from tradingagents.agents.utils.agent_utils import build_instrument_context
 from tradingagents.agents.utils.structured import (
     bind_structured,
@@ -19,10 +23,16 @@ def create_research_manager(llm):
 
         investment_debate_state = state["investment_debate_state"]
 
+        # Verified figures block (Fix 3, C1) — RM grades the debate against the
+        # same code-computed numbers the bull/bear saw, so the recommendation
+        # cannot drift from the underlying market reality.
+        quant_block = render_quant_context(state.get("quant_context") or {})
+        quant_section = f"\n\n{quant_block}\n" if quant_block else ""
+
         prompt = f"""As the Research Manager and debate facilitator, your role is to critically evaluate this round of debate and deliver a clear, actionable investment plan for the trader.
 
 {instrument_context}
-
+{quant_section}
 ---
 
 **Rating Scale** (use exactly one):
@@ -39,13 +49,14 @@ Commit to a clear stance whenever the debate's strongest arguments warrant one; 
 **Debate History:**
 {history}"""
 
-        investment_plan = invoke_structured_or_freetext(
+        result = invoke_structured_or_freetext(
             structured_llm,
             llm,
             prompt,
             render_research_plan,
             "Research Manager",
         )
+        investment_plan = result.text
 
         new_investment_debate_state = {
             "judge_decision": investment_plan,

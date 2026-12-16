@@ -1,3 +1,4 @@
+from tradingagents.agents.schemas import render_quant_context
 
 
 def create_neutral_debator(llm):
@@ -16,8 +17,13 @@ def create_neutral_debator(llm):
 
         trader_decision = state["trader_investment_plan"]
 
-        prompt = f"""As the Neutral Risk Analyst, your role is to provide a balanced perspective, weighing both the potential benefits and risks of the trader's decision or plan. You prioritize a well-rounded approach, evaluating the upsides and downsides while factoring in broader market trends, potential economic shifts, and diversification strategies.Here is the trader's decision:
+        # Verified figures block — same numbers the trader's entry/stop
+        # were anchored against, so risk arguments stay grounded.
+        quant_block = render_quant_context(state.get("quant_context") or {})
+        quant_section = f"\n\n{quant_block}\n" if quant_block else ""
 
+        prompt = f"""As the Neutral Risk Analyst, your role is to provide a balanced perspective, weighing both the potential benefits and risks of the trader's decision or plan. You prioritize a well-rounded approach, evaluating the upsides and downsides while factoring in broader market trends, potential economic shifts, and diversification strategies.Here is the trader's decision:
+{quant_section}
 {trader_decision}
 
 Your task is to challenge both the Aggressive and Conservative Analysts, pointing out where each perspective may be overly optimistic or overly cautious. Use insights from the following data sources to support a moderate, sustainable strategy to adjust the trader's decision:

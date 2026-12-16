@@ -71,3 +71,19 @@ class AgentState(MessagesState):
     ]
     final_trade_decision: Annotated[str, "Final decision made by the Risk Analysts"]
     past_context: Annotated[str, "Memory log context injected at run start (same-ticker decisions + cross-ticker lessons)"]
+    quant_context: Annotated[
+        dict,
+        "Verified market snapshot + model-proposed numbers, accumulated through the run. "
+        "Stored as a plain dict (serialized QuantContext); writer nodes (trader, PM) "
+        "merge by reading the existing dict, updating their keys, and returning the whole dict.",
+    ]
+    decision_meta: Annotated[
+        dict,
+        "Flat structured decision dict written by the Portfolio Manager: "
+        "rating, full target range (bear/base/bull/method/assumptions), the "
+        "verified current_price the decision was anchored on, implied_return, "
+        "time_horizon, and decision_status (ok/fallback_freetext/unresolved). "
+        "The run drivers persist this verbatim into run_stats.json under "
+        "'decision' so the batch summary formatter and the offline target "
+        "scoring script can consume it without re-parsing markdown.",
+    ]

@@ -16,14 +16,26 @@ class Propagator:
         self.max_recur_limit = max_recur_limit
 
     def create_initial_state(
-        self, company_name: str, trade_date: str, past_context: str = ""
+        self,
+        company_name: str,
+        trade_date: str,
+        past_context: str = "",
+        quant_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Create the initial state for the agent graph."""
+        """Create the initial state for the agent graph.
+
+        ``quant_context`` is the pre-computed verified-figures ledger
+        (a serialized :class:`QuantContext` dict).  No network I/O
+        happens here: the caller is responsible for building the
+        snapshot before invoking the graph so this function stays
+        deterministic and unit-testable.
+        """
         return {
             "messages": [("human", company_name)],
             "company_of_interest": company_name,
             "trade_date": str(trade_date),
             "past_context": past_context,
+            "quant_context": quant_context or {},
             "investment_debate_state": InvestDebateState(
                 {
                     "bull_history": "",

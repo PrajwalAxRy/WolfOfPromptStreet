@@ -1,3 +1,4 @@
+from tradingagents.agents.schemas import render_quant_context
 
 
 def create_bull_researcher(llm):
@@ -12,14 +13,22 @@ def create_bull_researcher(llm):
         news_report = state["news_report"]
         fundamentals_report = state["fundamentals_report"]
 
-        prompt = f"""You are a Bull Analyst advocating for investing in the stock. Your task is to build a strong, evidence-based case emphasizing growth potential, competitive advantages, and positive market indicators. Leverage the provided research and data to address concerns and counter bearish arguments effectively.
+        # Verified figures block — anchors the bull's quantitative claims
+        # on code-computed prices/multiples/regime data instead of letting
+        # them drift from the analyst prose.  Decision 3: the block visibly
+        # separates verified facts from model proposals.
+        quant_block = render_quant_context(state.get("quant_context") or {})
+        quant_section = f"\n\n{quant_block}\n" if quant_block else ""
 
+        prompt = f"""You are a Bull Analyst advocating for investing in the stock. Your task is to build a strong, evidence-based case emphasizing growth potential, competitive advantages, and positive market indicators. Leverage the provided research and data to address concerns and counter bearish arguments effectively.
+{quant_section}
 Key points to focus on:
 - Growth Potential: Highlight the company's market opportunities, revenue projections, and scalability.
 - Competitive Advantages: Emphasize factors like unique products, strong branding, or dominant market positioning.
 - Positive Indicators: Use financial health, industry trends, and recent positive news as evidence.
 - Bear Counterpoints: Critically analyze the bear argument with specific data and sound reasoning, addressing concerns thoroughly and showing why the bull perspective holds stronger merit.
 - Engagement: Present your argument in a conversational style, engaging directly with the bear analyst's points and debating effectively rather than just listing data.
+- Regime framing: when the verified figures show the sector is re-rating (positive sector 6m return, ETF above its 200DMA, and the stock keeping pace or leading), you are invited to make the multiple-expansion / re-rating case explicitly — but only when the data supports it. Treat the regime signal as one input, not a mandate.
 
 Resources available:
 Market research report: {market_research_report}

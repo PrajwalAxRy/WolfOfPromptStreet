@@ -2,6 +2,7 @@
 
 import logging
 import os
+import time
 from pathlib import Path
 import json
 from datetime import datetime, timedelta
@@ -41,10 +42,141 @@ from tradingagents.agents.utils.agent_utils import (
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
 from .conditional_logic import ConditionalLogic
+from .heartbeat import HeartbeatCallbackHandler
 from .setup import GraphSetup
 from .propagation import Propagator
 from .reflection import Reflector
 from .signal_processing import SignalProcessor
+from .stats import StatsCallbackHandler, format_run_stats_markdown
+
+
+def _build_initial_quant_context(company_name: str, trade_date: str) -> Dict[str, Any]:
+    """Build the serialized ``QuantContext`` dict seeded into the initial state.
+
+    Wrapped in a top-level try so a vendor outage at run start never
+    blocks the graph: a fully-failed snapshot still proceeds, with the
+    rendered block showing ``n/a`` everywhere (decision 2).  The dict
+    shape matches the serialization the trader/PM nodes will read and
+    write later.
+    """
+    try:
+        from tradingagents.agents.schemas import QuantContext
+        from tradingagents.dataflows.snapshot import build_market_snapshot
+
+        snapshot = build_market_snapshot(company_name, str(trade_date))
+        return QuantContext(snapshot=snapshot).model_dump()
+    except Exception as exc:
+        logger.warning(
+            "quant_context: failed to build market snapshot for %s on %s (%s); "
+            "continuing with empty ledger",
+            company_name, trade_date, exc,
+        )
+        return {}
+
+
+# Sentinel returned in place of a rating when the final-decision path could
+# not recover one (Fix 6 / E2). Shown verbatim in the CLI dashboard and the
+# batch summary so a fallback failure is never silently coerced to Hold.
+DECISION_UNRESOLVED = "UNRESOLVED"
+
+
+class AnalysisTimeoutError(TimeoutError):
+    """Raised when a single ticker's analysis exceeds ``analysis_timeout_s``.
+
+    Subclasses :class:`TimeoutError` so callers that only catch ``TimeoutError``
+    keep working, while batch runners that want to distinguish a run-level
+    timeout from a per-HTTP-request timeout can match this class specifically.
+    """
+
+    def __init__(
+        self,
+        ticker: str,
+        trade_date: str,
+        elapsed_s: float,
+        timeout_s: float,
+    ) -> None:
+        self.ticker = ticker
+        self.trade_date = trade_date
+        self.elapsed_s = float(elapsed_s)
+        self.timeout_s = float(timeout_s)
+        super().__init__(
+            f"Analysis for {ticker} on {trade_date} exceeded "
+            f"{self.timeout_s:.0f}s wall-clock limit "
+            f"(elapsed={self.elapsed_s:.0f}s)"
+        )
+
+
+def _compute_target_signals(
+    meta: Optional[Dict[str, Any]],
+    raw_return: float,
+    holding_days: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    """Derive ``target_base`` / ``progress_proxy`` / ``reached_base`` signals.
+
+    Fix 7 D4, library-loop half.  ``_resolve_pending_entries`` already
+    fetched a short price window (the existing ~5-day holding window) to
+    score the directional call; this helper turns that same window's raw
+    return into target-accuracy signals when the entry was written with
+    decision metadata.  Returns ``None`` when there is nothing to score
+    (entry predates Fix 7 capture, or the metadata lacks a target).
+    """
+    if not isinstance(meta, dict):
+        return None
+    price_at_decision = meta.get("price_at_decision")
+    target_base = meta.get("price_target_base")
+    rating = meta.get("rating")
+    if price_at_decision is None or target_base is None:
+        return None
+    try:
+        price_at_decision = float(price_at_decision)
+        target_base = float(target_base)
+    except (TypeError, ValueError):
+        return None
+
+    # The 5-day window is a coarse early read; multi-month targets won't
+    # mature here, but the progress proxy still tells future analysts
+    # which way the position moved off the decision price.
+    price_now = price_at_decision * (1.0 + raw_return)
+    denom = target_base - price_at_decision
+    progress = (price_now - price_at_decision) / denom if denom != 0 else None
+
+    reached: Optional[bool]
+    if rating in {"Buy", "Overweight"}:
+        reached = price_now >= target_base
+    elif rating in {"Sell", "Underweight"}:
+        reached = price_now <= target_base
+    else:
+        reached = None
+
+    return {
+        "price_at_decision": price_at_decision,
+        "target_base": target_base,
+        "progress_proxy": progress,
+        "reached_base": reached,
+        "holding_days": holding_days,
+    }
+
+
+def derive_decision_label(
+    final_state: Dict[str, Any], signal_processor: Any,
+) -> str:
+    """Return the user-visible decision string for ``final_state``.
+
+    Prefers ``decision_meta["rating"]`` (the structured rating the PM node
+    captured before rendering) over re-parsing the markdown — this is the
+    single chokepoint that prevents the legacy ``parse_rating`` default
+    from silently turning an unresolved run into a Hold. When the meta
+    isn't there at all (older code path, malformed state), falls through
+    to the previous ``SignalProcessor`` behaviour for backward compat.
+    """
+    meta = final_state.get("decision_meta") if isinstance(final_state, dict) else None
+    if isinstance(meta, dict):
+        status = meta.get("decision_status")
+        rating = meta.get("rating")
+        if status == "unresolved" or rating is None:
+            return DECISION_UNRESOLVED
+        return rating
+    return signal_processor.process_signal(final_state["final_trade_decision"])
 
 
 class TradingAgentsGraph:
@@ -67,7 +199,36 @@ class TradingAgentsGraph:
         """
         self.debug = debug
         self.config = config or DEFAULT_CONFIG
-        self.callbacks = callbacks or []
+        self.callbacks = list(callbacks) if callbacks else []
+
+        # Reuse any caller-supplied stats handler to avoid double-counting, else
+        # create one and add it to the callback list so run stats are always
+        # tracked and persisted alongside the state log.
+        self.stats_handler = next(
+            (cb for cb in self.callbacks if isinstance(cb, StatsCallbackHandler)),
+            None,
+        )
+        if self.stats_handler is None:
+            self.stats_handler = StatsCallbackHandler()
+            self.callbacks.append(self.stats_handler)
+
+        # Optional out-of-band heartbeat: when ``heartbeat_dir`` is set in
+        # config, write a live status snapshot + activity log so a hung run can
+        # be distinguished from a slow one by tailing files from another shell.
+        self.heartbeat_handler = None
+        heartbeat_dir = self.config.get("heartbeat_dir")
+        if heartbeat_dir and self.config.get("heartbeat_enabled", True):
+            self.heartbeat_handler = next(
+                (cb for cb in self.callbacks if isinstance(cb, HeartbeatCallbackHandler)),
+                None,
+            )
+            if self.heartbeat_handler is None:
+                self.heartbeat_handler = HeartbeatCallbackHandler(
+                    Path(heartbeat_dir),
+                    throttle_ms=self.config.get("heartbeat_throttle_ms", 500),
+                    heartbeat_interval_s=self.config.get("heartbeat_interval_s", 1.0),
+                )
+                self.callbacks.append(self.heartbeat_handler)
 
         # Update the interface's config
         set_config(self.config)
@@ -76,24 +237,32 @@ class TradingAgentsGraph:
         os.makedirs(self.config["data_cache_dir"], exist_ok=True)
         os.makedirs(self.config["results_dir"], exist_ok=True)
 
-        # Initialize LLMs with provider-specific thinking configuration
-        llm_kwargs = self._get_provider_kwargs()
+        # Resolve provider/endpoint/effort independently per thinking role so
+        # quick and deep can use different providers (e.g. quick = Anthropic
+        # Sonnet, deep = gateway GPT-5.5). Falls back to the legacy single-provider
+        # keys when the per-role keys are absent (non-CLI entry points).
+        deep_provider, deep_url, deep_effort = self._resolve_role("deep")
+        quick_provider, quick_url, quick_effort = self._resolve_role("quick")
+
+        deep_kwargs = self._get_role_kwargs(deep_provider, deep_effort)
+        quick_kwargs = self._get_role_kwargs(quick_provider, quick_effort)
 
         # Add callbacks to kwargs if provided (passed to LLM constructor)
         if self.callbacks:
-            llm_kwargs["callbacks"] = self.callbacks
+            deep_kwargs["callbacks"] = self.callbacks
+            quick_kwargs["callbacks"] = self.callbacks
 
         deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
+            provider=deep_provider,
             model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            base_url=deep_url,
+            **deep_kwargs,
         )
         quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
+            provider=quick_provider,
             model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            base_url=quick_url,
+            **quick_kwargs,
         )
 
         self.deep_thinking_llm = deep_client.get_llm()
@@ -130,25 +299,67 @@ class TradingAgentsGraph:
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
 
-    def _get_provider_kwargs(self) -> Dict[str, Any]:
-        """Get provider-specific kwargs for LLM client creation."""
-        kwargs = {}
-        provider = self.config.get("llm_provider", "").lower()
+    def _resolve_role(self, role: str) -> Tuple[str, Optional[str], Any]:
+        """Resolve ``(provider, base_url, effort)`` for a thinking role.
+
+        Prefers the per-role config keys written by the interactive CLI
+        (e.g. ``deep_think_provider`` / ``deep_think_backend_url`` /
+        ``deep_think_effort``). When the per-role provider is absent, falls
+        back to the legacy single-provider keys (``llm_provider`` /
+        ``backend_url`` + the provider-specific effort keys) so non-CLI entry
+        points keep working unchanged.
+        """
+        role_provider = self.config.get(f"{role}_think_provider")
+        if role_provider:
+            provider = role_provider.lower()
+            base_url = self.config.get(f"{role}_think_backend_url")
+            effort = self.config.get(f"{role}_think_effort")
+            return provider, base_url, effort
+
+        provider = (self.config.get("llm_provider") or "").lower()
+        base_url = self.config.get("backend_url")
+        return provider, base_url, self._legacy_effort(provider)
+
+    def _legacy_effort(self, provider: str) -> Any:
+        """Effort for the legacy single-provider keys, by provider family."""
+        if provider == "google":
+            return self.config.get("google_thinking_level")
+        if provider in ("openai", "gateway_openai"):
+            return self.config.get("openai_reasoning_effort")
+        if provider in ("anthropic", "gateway_anthropic"):
+            return self.config.get("anthropic_effort")
+        return None
+
+    def _get_role_kwargs(self, provider: str, effort: Any) -> Dict[str, Any]:
+        """Build LLM constructor kwargs for one role's provider + effort."""
+        kwargs: Dict[str, Any] = {}
+
+        # Enable token streaming so the heartbeat's token counter ticks. Each
+        # client forwards ``streaming`` through to its underlying ChatXxx
+        # constructor (all of which accept it).
+        if self.config.get("enable_streaming"):
+            kwargs["streaming"] = True
+
+        # Per-request timeout + retries so a stalled provider call fails fast
+        # instead of wedging the whole batch. Every client forwards both keys
+        # through to its underlying ChatXxx constructor.
+        timeout = self.config.get("llm_request_timeout")
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        max_retries = self.config.get("llm_max_retries")
+        if max_retries is not None:
+            kwargs["max_retries"] = max_retries
+
+        provider = (provider or "").lower()
+        if not effort:
+            return kwargs
 
         if provider == "google":
-            thinking_level = self.config.get("google_thinking_level")
-            if thinking_level:
-                kwargs["thinking_level"] = thinking_level
-
-        elif provider == "openai":
-            reasoning_effort = self.config.get("openai_reasoning_effort")
-            if reasoning_effort:
-                kwargs["reasoning_effort"] = reasoning_effort
-
-        elif provider == "anthropic":
-            effort = self.config.get("anthropic_effort")
-            if effort:
-                kwargs["effort"] = effort
+            kwargs["thinking_level"] = effort
+        elif provider in ("openai", "gateway_openai"):
+            kwargs["reasoning_effort"] = effort
+        elif provider in ("anthropic", "gateway_anthropic"):
+            kwargs["effort"] = effort
 
         return kwargs
 
@@ -245,10 +456,16 @@ class TradingAgentsGraph:
             raw, alpha, days = self._fetch_returns(ticker, entry["date"])
             if raw is None:
                 continue  # price not available yet — try again next run
+            target_signals = _compute_target_signals(
+                meta=entry.get("decision_meta"),
+                raw_return=raw,
+                holding_days=days,
+            )
             reflection = self.reflector.reflect_on_final_decision(
                 final_decision=entry.get("decision", ""),
                 raw_return=raw,
                 alpha_return=alpha,
+                target_signals=target_signals,
             )
             updates.append({
                 "ticker": ticker,
@@ -299,30 +516,67 @@ class TradingAgentsGraph:
                 self._checkpointer_ctx.__exit__(None, None, None)
                 self._checkpointer_ctx = None
                 self.graph = self.workflow.compile()
+            if self.heartbeat_handler is not None:
+                self.heartbeat_handler.close()
 
     def _run_graph(self, company_name, trade_date):
         """Execute the graph and write the resulting state to disk and memory log."""
-        # Initialize state — inject memory log context for PM.
+        # Initialize state — inject memory log context for PM and the
+        # deterministic verified-figures ledger every downstream agent
+        # will read. Snapshot construction lives at the driver level so
+        # ``Propagator.create_initial_state`` stays pure (test-friendly).
         past_context = self.memory_log.get_past_context(company_name)
+        quant_context = _build_initial_quant_context(company_name, trade_date)
         init_agent_state = self.propagator.create_initial_state(
-            company_name, trade_date, past_context=past_context
+            company_name,
+            trade_date,
+            past_context=past_context,
+            quant_context=quant_context,
         )
-        args = self.propagator.get_graph_args()
+        args = self.propagator.get_graph_args(callbacks=self.callbacks)
 
         # Inject thread_id so same ticker+date resumes, different date starts fresh.
         if self.config.get("checkpoint_enabled"):
             tid = thread_id(company_name, str(trade_date))
             args.setdefault("config", {}).setdefault("configurable", {})["thread_id"] = tid
 
+        timeout_s = self.config.get("analysis_timeout_s")
+        deadline = time.monotonic() + timeout_s if timeout_s else None
+
+        def _raise_if_past_deadline(started_at: float) -> None:
+            if deadline is not None and time.monotonic() > deadline:
+                raise AnalysisTimeoutError(
+                    ticker=company_name,
+                    trade_date=str(trade_date),
+                    elapsed_s=time.monotonic() - started_at,
+                    timeout_s=timeout_s,
+                )
+
+        started_at = time.monotonic()
         if self.debug:
             trace = []
             for chunk in self.graph.stream(init_agent_state, **args):
+                _raise_if_past_deadline(started_at)
                 if len(chunk["messages"]) == 0:
                     pass
                 else:
                     chunk["messages"][-1].pretty_print()
                     trace.append(chunk)
             final_state = trace[-1]
+        elif deadline is not None:
+            # With a deadline configured we drive the graph via .stream()
+            # instead of .invoke() so the wall-clock check can run between
+            # nodes. ``stream_mode="values"`` (set in Propagator.get_graph_args)
+            # yields the full state at each step, so the last chunk IS the
+            # final state — identical to what .invoke() would return.
+            final_state = None
+            for chunk in self.graph.stream(init_agent_state, **args):
+                _raise_if_past_deadline(started_at)
+                final_state = chunk
+            if final_state is None:
+                raise RuntimeError(
+                    f"Graph produced no chunks for {company_name} on {trade_date}"
+                )
         else:
             final_state = self.graph.invoke(init_agent_state, **args)
 
@@ -333,10 +587,14 @@ class TradingAgentsGraph:
         self._log_state(trade_date, final_state)
 
         # Store decision for deferred reflection on the next same-ticker run.
+        # Pass through ``decision_meta`` (Fix 7) so the memory-log entry
+        # carries the verified price + structured target alongside the
+        # rendered prose, without widening the positional tag line.
         self.memory_log.store_decision(
             ticker=company_name,
             trade_date=trade_date,
             final_trade_decision=final_state["final_trade_decision"],
+            decision_meta=final_state.get("decision_meta"),
         )
 
         # Clear checkpoint on successful completion to avoid stale state.
@@ -345,7 +603,7 @@ class TradingAgentsGraph:
                 self.config["data_cache_dir"], company_name, str(trade_date)
             )
 
-        return final_state, self.process_signal(final_state["final_trade_decision"])
+        return final_state, derive_decision_label(final_state, self.signal_processor)
 
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""
@@ -388,6 +646,17 @@ class TradingAgentsGraph:
         log_path = directory / f"full_states_log_{trade_date}.json"
         with open(log_path, "w", encoding="utf-8") as f:
             json.dump(self.log_states_dict[str(trade_date)], f, indent=4)
+
+        # Persist run-stats (tokens + cost) alongside the state log so the
+        # Python API surfaces the same information the CLI writes next to its
+        # reports.
+        stats = self.stats_handler.get_stats()
+        (directory / f"run_stats_{trade_date}.md").write_text(
+            format_run_stats_markdown(stats), encoding="utf-8"
+        )
+        (directory / f"run_stats_{trade_date}.json").write_text(
+            json.dumps(stats, indent=2, default=str), encoding="utf-8"
+        )
 
     def process_signal(self, full_signal):
         """Process a signal to extract the core decision."""

@@ -20,6 +20,7 @@ def create_news_analyst(llm):
 
         system_message = (
             "You are a news researcher tasked with analyzing recent news and trends over the past week. Please write a comprehensive report of the current state of the world that is relevant for trading and macroeconomics. Use the available tools: get_news(query, start_date, end_date) for company-specific or targeted news searches, and get_global_news(curr_date, look_back_days, limit) for broader macroeconomic news. Provide specific, actionable insights with supporting evidence to help traders make informed decisions."
+            + " In addition to company-specific news, you MUST also cover the stock's sector and industry context with explicit queries against get_news: is the industry in a hype / re-rating cycle (e.g. semiconductors during an AI cycle, memory / storage during a memory cycle, biotech during a wave of approvals), or is it normalizing / de-rating? Are there demand or capacity shifts? Then briefly survey 2-3 named peer companies in the same industry using get_news on their tickers, noting how they are trading and what their recent news flow looks like. Use the dates bounded by the current trade date — do not search beyond it. The goal is regime / peer context, not a long peer report; one paragraph each is enough."
             + """ Make sure to append a Markdown table at the end of the report to organize key points in the report, organized and easy to read."""
             + get_language_instruction()
         )

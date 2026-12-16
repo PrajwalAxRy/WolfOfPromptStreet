@@ -1,10 +1,19 @@
 """Append-only markdown decision log for TradingAgents."""
 
-from typing import List, Optional
+import json
+from typing import Any, Dict, List, Optional
 from pathlib import Path
 import re
 
 from tradingagents.agents.utils.rating import parse_rating
+
+
+# Prefix used for the structured decision-metadata line inside the DECISION
+# body (Fix 7 capture, library path). Future readers can grep ``DECISION_META:``
+# to pull the structured numbers out without re-parsing the rendered
+# markdown. Kept inside the body — never on the positional tag line — so
+# old log entries continue to parse with the unchanged field layout.
+DECISION_META_PREFIX = "DECISION_META: "
 
 
 class TradingMemoryLog:
@@ -33,8 +42,19 @@ class TradingMemoryLog:
         ticker: str,
         trade_date: str,
         final_trade_decision: str,
+        decision_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Append pending entry at end of propagate(). No LLM call."""
+        """Append pending entry at end of propagate(). No LLM call.
+
+        ``decision_meta`` is the structured decision dict the Portfolio
+        Manager wrote into ``final_state`` (Fix 7). When present, it is
+        serialized as a single JSON line prefixed with ``DECISION_META:``
+        inside the DECISION body, so the deferred-resolution loop (and any
+        future offline analysis) can read the verified price + target
+        without re-parsing the rendered markdown. The positional tag line
+        is deliberately left unchanged so older log entries keep parsing
+        with the existing field layout.
+        """
         if not self._log_path:
             return
         # Idempotency guard: fast raw-text scan instead of full parse
@@ -45,7 +65,20 @@ class TradingMemoryLog:
                     return
         rating = parse_rating(final_trade_decision)
         tag = f"[{trade_date} | {ticker} | {rating} | pending]"
-        entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
+        body_parts = []
+        if decision_meta:
+            try:
+                body_parts.append(
+                    DECISION_META_PREFIX + json.dumps(decision_meta, default=str)
+                )
+                body_parts.append("")  # blank line separator before the markdown
+            except (TypeError, ValueError):
+                # Defensive: if the meta isn't JSON-serializable for some
+                # reason, drop it silently rather than corrupt the log.
+                pass
+        body_parts.append(final_trade_decision)
+        body = "\n".join(body_parts)
+        entry = f"{tag}\n\nDECISION:\n{body}{self._SEPARATOR}"
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(entry)
 
@@ -279,6 +312,7 @@ class TradingMemoryLog:
         reflection_match = self._REFLECTION_RE.search(body)
         entry["decision"] = decision_match.group(1).strip() if decision_match else ""
         entry["reflection"] = reflection_match.group(1).strip() if reflection_match else ""
+        entry["decision_meta"] = _extract_decision_meta(entry["decision"])
         return entry
 
     def _format_full(self, e: dict) -> str:
@@ -298,3 +332,24 @@ class TradingMemoryLog:
         text = e["decision"][:300]
         suffix = "..." if len(e["decision"]) > 300 else ""
         return f"{tag}\n{text}{suffix}"
+
+
+def _extract_decision_meta(decision_body: str) -> Optional[Dict[str, Any]]:
+    """Pull the ``DECISION_META:`` JSON line out of a decision body, if any.
+
+    Defensive: malformed JSON, missing prefix, or an entry written before
+    Fix 7 capture all yield ``None`` so callers can branch on ``is None``
+    rather than handle a bunch of edge-case shapes.
+    """
+    if not decision_body:
+        return None
+    for line in decision_body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(DECISION_META_PREFIX):
+            payload = stripped[len(DECISION_META_PREFIX):].strip()
+            try:
+                meta = json.loads(payload)
+                return meta if isinstance(meta, dict) else None
+            except (TypeError, ValueError):
+                return None
+    return None
