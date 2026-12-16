@@ -1,0 +1,32 @@
+# Ignore patterns for Claude Code
+# These folders contain generated artifacts, vendored binaries, or low-signal
+# content that wastes context window without helping with code tasks.
+
+# Compiled build artifacts
+build/
+*.egg-info/
+
+# Runtime output (written by propagate(), not source)
+reports/
+
+# Long-form human tutorial docs — not needed for code tasks
+docs/onboarding/
+
+# Image and static assets — no code-task value
+assets/
+cli/static/
+
+# Release notes — large, read on demand if needed
+CHANGELOG.md
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Package manager lock (read-only reference, never edit)
+uv.lock
+
+# Local env files (defensive — already gitignored)
+.env
+.env.local
