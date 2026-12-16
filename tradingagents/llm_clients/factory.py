@@ -42,6 +42,14 @@ def create_llm_client(
         from .anthropic_client import AnthropicClient
         return AnthropicClient(model, base_url, **kwargs)
 
+    if provider_lower == "gateway_anthropic":
+        from .gateway_client import GatewayAnthropicClient
+        return GatewayAnthropicClient(model, base_url, **kwargs)
+
+    if provider_lower == "gateway_openai":
+        from .gateway_client import GatewayOpenAIClient
+        return GatewayOpenAIClient(model, base_url, **kwargs)
+
     if provider_lower == "google":
         from .google_client import GoogleClient
         return GoogleClient(model, base_url, **kwargs)

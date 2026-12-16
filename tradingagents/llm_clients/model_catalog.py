@@ -25,15 +25,47 @@ MODEL_OPTIONS: ProviderModeOptions = {
     },
     "anthropic": {
         "quick": [
-            ("Claude Sonnet 4.6 - Best speed and intelligence balance", "claude-sonnet-4-6"),
+            ("Claude Sonnet 4.6 - Latest Sonnet, best speed/intelligence balance", "claude-sonnet-4-6"),
             ("Claude Haiku 4.5 - Fast, near-instant responses", "claude-haiku-4-5"),
-            ("Claude Sonnet 4.5 - Agents and coding", "claude-sonnet-4-5"),
+            ("Claude Sonnet 4.5 - Previous Sonnet, agents and coding", "claude-sonnet-4-5"),
         ],
         "deep": [
-            ("Claude Opus 4.6 - Most intelligent, agents and coding", "claude-opus-4-6"),
-            ("Claude Opus 4.5 - Premium, max intelligence", "claude-opus-4-5"),
-            ("Claude Sonnet 4.6 - Best speed and intelligence balance", "claude-sonnet-4-6"),
-            ("Claude Sonnet 4.5 - Agents and coding", "claude-sonnet-4-5"),
+            ("Claude Opus 4.8 - Latest flagship, best agentic coding and reasoning", "claude-opus-4-8"),
+            ("Claude Opus 4.6 - Previous flagship, agents and coding", "claude-opus-4-6"),
+            ("Claude Opus 4.5 - Older flagship", "claude-opus-4-5"),
+            ("Claude Sonnet 4.6 - Latest Sonnet, best speed/intelligence balance", "claude-sonnet-4-6"),
+            ("Claude Sonnet 4.5 - Previous Sonnet, agents and coding", "claude-sonnet-4-5"),
+        ],
+    },
+    "gateway_anthropic": {
+        "quick": [
+            ("Claude Sonnet 4.6 (via LLM Gateway) - Latest Sonnet, speed/intelligence balance", "claude-sonnet-4-6"),
+            ("Claude Haiku 4.5 (via LLM Gateway) - Fast, near-instant", "claude-haiku-4-5"),
+            ("Claude Sonnet 4.5 (via LLM Gateway) - Previous Sonnet", "claude-sonnet-4-5"),
+            ("GPT-5.5 (via LLM Gateway) - Newest, best reasoning", "gpt-5.5"),
+        ],
+        "deep": [
+            ("Claude Opus 4.8 (via LLM Gateway) - Latest flagship, best agentic coding", "claude-opus-4-8"),
+            ("Claude Opus 4.6 (via LLM Gateway) - Previous flagship", "claude-opus-4-6"),
+            ("Claude Opus 4.5 (via LLM Gateway) - Older flagship", "claude-opus-4-5"),
+            ("Claude Sonnet 4.6 (via LLM Gateway) - Latest Sonnet, speed/intelligence balance", "claude-sonnet-4-6"),
+            ("Claude Opus 4.1 (via LLM Gateway) - Legacy tier ($15/$75)", "claude-opus-4-1"),
+        ],
+    },
+    "gateway_openai": {
+        "quick": [
+            ("GPT-5.5 (via LLM Gateway) - Newest, best reasoning", "gpt-5.5"),
+            ("GPT-5.4 Mini (via LLM Gateway) - Fast, strong coding/tool use", "gpt-5.4-mini"),
+            ("GPT-5 Mini (via LLM Gateway) - Fast", "gpt-5-mini"),
+            ("GPT-5.4 Nano (via LLM Gateway) - Cheapest", "gpt-5.4-nano"),
+            ("Custom model ID", "custom"),
+        ],
+        "deep": [
+            ("GPT-5.5 (via LLM Gateway) - Newest, best reasoning", "gpt-5.5"),
+            ("GPT-5.4 (via LLM Gateway) - Frontier, 1M context", "gpt-5.4"),
+            ("o3 (via LLM Gateway) - Dedicated reasoning model", "o3"),
+            ("GPT-5.2 (via LLM Gateway) - Strong reasoning, cost-effective", "gpt-5.2"),
+            ("Custom model ID", "custom"),
         ],
     },
     "google": {
