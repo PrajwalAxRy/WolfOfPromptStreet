@@ -610,13 +610,22 @@ class TestPortfolioManagerInjection:
     def test_pm_returns_rendered_markdown_with_rating(self):
         """The structured PortfolioDecision is rendered to markdown that
         downstream consumers (memory log, signal processor, CLI display)
-        can parse without any extra LLM call."""
+        can parse without any extra LLM call.
+
+        After Fix 4 the flat ``price_target`` field was replaced by
+        ``target_base`` / ``target_bear`` / ``target_bull`` / ``target_method``
+        / ``target_assumptions`` — but the rendered ``**Price Target**:``
+        line keeps its old shape (decision 1) so ``_read_rating`` and any
+        external grep-based parsers don't need migration.
+        """
         captured = {}
         decision = PortfolioDecision(
             rating=PortfolioRating.OVERWEIGHT,
             executive_summary="Build position gradually over the next two weeks.",
             investment_thesis="AI capex cycle remains intact; institutional flows constructive.",
-            price_target=215.0,
+            target_base=215.0,
+            target_bear=180.0,
+            target_bull=240.0,
             time_horizon="3-6 months",
         )
         llm = _structured_pm_llm(captured, decision)
@@ -627,6 +636,7 @@ class TestPortfolioManagerInjection:
         assert "**Executive Summary**: Build position gradually" in md
         assert "**Investment Thesis**: AI capex cycle" in md
         assert "**Price Target**: 215.0" in md
+        assert "**Target Range**: 180.0 / 215.0 / 240.0" in md
         assert "**Time Horizon**: 3-6 months" in md
 
     def test_pm_falls_back_to_freetext_when_structured_unavailable(self):
